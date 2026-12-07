@@ -20,7 +20,8 @@ pub use host::HostRuntime;
 pub use layout::{LayoutNodeId, LayoutStyleError, TaffyTreeProjection, taffy_style_from_computed};
 pub use layout_compute::{LayoutComputeError, NativeLayoutPass};
 pub use renderer::{
-    GpuContext, GpuInitError, NativeRenderer, RenderElement, RenderInput, render_frame,
+    ElementGeometry, GpuContext, GpuInitError, NativeRenderer, RenderElement, RenderInput,
+    render_frame, render_frame_with_geometry,
 };
 pub use style::{
     ComputedStyle, CssStyleEngine, StyleAdapter, StyleCommit, StyleCommitAdapter, StylePassError,

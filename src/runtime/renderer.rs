@@ -1,9 +1,20 @@
 use super::ui::{ElementHandle, UiElement, UiModel};
 use crate::deque_tree::{NodeId, RenderFrame};
 
+/// Final layout rectangle in CSS pixels, relative to the element's parent.
+/// Produced by the layout subsystem; the renderer never computes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 pub struct RenderElement<'a> {
     pub handle: ElementHandle,
     pub element: &'a UiElement,
+    pub geometry: Option<ElementGeometry>,
 }
 pub struct RenderInput<'a> {
     pub node: NodeId,
@@ -23,6 +34,16 @@ pub fn render_frame<R: NativeRenderer>(
     ui: &UiModel,
     frame: &RenderFrame,
 ) -> Result<(), R::Error> {
+    render_frame_with_geometry(renderer, ui, frame, |_| None)
+}
+
+/// Like [`render_frame`], attaching layout geometry looked up by stable handle.
+pub fn render_frame_with_geometry<R: NativeRenderer>(
+    renderer: &mut R,
+    ui: &UiModel,
+    frame: &RenderFrame,
+    geometry: impl Fn(ElementHandle) -> Option<ElementGeometry>,
+) -> Result<(), R::Error> {
     renderer.begin_frame()?;
     let render_result = (|| {
         for id in frame.stack().iter() {
@@ -33,7 +54,11 @@ pub fn render_frame<R: NativeRenderer>(
                 let mut elements = Vec::with_capacity(node.deque().len());
                 for (entry, element) in node.deque().ids().rev().zip(node.deque().iter().rev()) {
                     if let Some(handle) = ui.element_handle_for_entry(id, entry) {
-                        elements.push(RenderElement { handle, element });
+                        elements.push(RenderElement {
+                            handle,
+                            element,
+                            geometry: geometry(handle),
+                        });
                     }
                 }
                 renderer.render_deque(RenderInput { node: id, elements })?;
@@ -103,6 +128,63 @@ mod tests {
             Err("render failed")
         );
         assert!(renderer.ended);
+    }
+
+    #[test]
+    fn geometry_lookup_attaches_final_rectangles_by_element_handle() {
+        #[derive(Default)]
+        struct GeometryRecorder {
+            seen: Vec<(String, Option<ElementGeometry>)>,
+        }
+        impl NativeRenderer for GeometryRecorder {
+            type Error = ();
+            fn begin_frame(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn render_deque(&mut self, input: RenderInput<'_>) -> Result<(), Self::Error> {
+                self.seen.extend(
+                    input
+                        .elements
+                        .into_iter()
+                        .map(|e| (e.element.tag.clone(), e.geometry)),
+                );
+                Ok(())
+            }
+            fn end_frame(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let mut ui = UiModel::new();
+        let root = ui.create_root_deque().unwrap();
+        let main = ui.create_element(root, "main", End::Back).unwrap();
+        let _other = ui.create_element(root, "aside", End::Back).unwrap();
+        let frame = ui.prepare_render();
+
+        let rect = ElementGeometry {
+            x: 4.0,
+            y: 8.0,
+            width: 120.0,
+            height: 30.0,
+        };
+        let mut renderer = GeometryRecorder::default();
+        render_frame_with_geometry(&mut renderer, &ui, &frame, |handle| {
+            (handle == main).then_some(rect)
+        })
+        .unwrap();
+
+        let main_geometry = renderer
+            .seen
+            .iter()
+            .find(|(tag, _)| tag == "main")
+            .map(|(_, geometry)| *geometry);
+        let aside_geometry = renderer
+            .seen
+            .iter()
+            .find(|(tag, _)| tag == "aside")
+            .map(|(_, geometry)| *geometry);
+        assert_eq!(main_geometry, Some(Some(rect)));
+        assert_eq!(aside_geometry, Some(None));
     }
 
     #[test]
