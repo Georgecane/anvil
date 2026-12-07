@@ -153,6 +153,34 @@ pub(crate) struct UiMutation {
     pub hash_changed_deques: Vec<NodeId>,
 }
 
+/// Independent consumers of Stylo's computed-style output stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputedStyleConsumer {
+    Layout,
+    Renderer,
+}
+
+impl ComputedStyleConsumer {
+    fn index(self) -> usize {
+        match self {
+            Self::Layout => 0,
+            Self::Renderer => 1,
+        }
+    }
+}
+
+/// A property-level delta produced by a successful computed-style commit.
+///
+/// The element's current values remain in UiModel; this journal records only
+/// which properties changed and when, so consumers can read the latest values
+/// without storing another copy of the complete computed-style map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputedStyleChange {
+    pub revision: u64,
+    pub element: ElementHandle,
+    pub changed_properties: Vec<String>,
+}
+
 pub(crate) struct UiBatchState {
     pub deques: HashMap<DequeHandle, VecDeque<ElementHandle>>,
     pub subtree_spans: HashMap<DequeHandle, VecDeque<usize>>,
@@ -208,6 +236,19 @@ impl<'a> LogicalProjection<'a> {
     }
     pub(crate) fn mutation_revision(&self) -> u64 {
         self.model.mutation_revision
+    }
+    pub(crate) fn computed_style_revision(&self) -> u64 {
+        self.model.computed_style_revision
+    }
+    pub(crate) fn computed_style_changes_for(
+        &self,
+        consumer: ComputedStyleConsumer,
+    ) -> impl Iterator<Item = &ComputedStyleChange> {
+        let revision = self.model.computed_style_cursors[consumer.index()];
+        self.model
+            .computed_style_journal
+            .iter()
+            .filter(move |change| change.revision > revision)
     }
     pub(crate) fn mutations_since(&self, revision: u64) -> impl Iterator<Item = &UiMutation> {
         self.model
@@ -276,7 +317,11 @@ pub struct UiModel {
     topology_sealed: bool,
     mutation_revision: u64,
     acknowledged_mutation_revision: u64,
+    layout_mutation_cursor: Option<u64>,
     mutation_journal: VecDeque<UiMutation>,
+    computed_style_revision: u64,
+    computed_style_cursors: [u64; 2],
+    computed_style_journal: VecDeque<ComputedStyleChange>,
     deferred_registry_checks: Option<HashSet<NodeId>>,
     render_stack_batch_active: bool,
     deferred_render_stack_refresh: bool,
@@ -361,7 +406,11 @@ impl UiModel {
             topology_sealed: true,
             mutation_revision: 0,
             acknowledged_mutation_revision: 0,
+            layout_mutation_cursor: None,
             mutation_journal: VecDeque::new(),
+            computed_style_revision: 0,
+            computed_style_cursors: [0; 2],
+            computed_style_journal: VecDeque::new(),
             deferred_registry_checks: None,
             render_stack_batch_active: false,
             deferred_render_stack_refresh: false,
@@ -379,7 +428,11 @@ impl UiModel {
             topology_sealed: false,
             mutation_revision: 0,
             acknowledged_mutation_revision: 0,
+            layout_mutation_cursor: None,
             mutation_journal: VecDeque::new(),
+            computed_style_revision: 0,
+            computed_style_cursors: [0; 2],
+            computed_style_journal: VecDeque::new(),
             deferred_registry_checks: None,
             render_stack_batch_active: false,
             deferred_render_stack_refresh: false,
@@ -552,12 +605,40 @@ impl UiModel {
         });
     }
 
+    /// Stylo is the source-mutation consumer. Layout registers independently
+    /// when it takes its first complete snapshot.
     pub(crate) fn acknowledge_mutations(&mut self, revision: u64) {
-        self.acknowledged_mutation_revision = self.acknowledged_mutation_revision.max(revision);
+        self.acknowledged_mutation_revision = self
+            .acknowledged_mutation_revision
+            .max(revision.min(self.mutation_revision));
+        self.prune_mutation_journal();
+    }
+
+    /// Register Layout after it has established a complete derived-state
+    /// snapshot. Historical mutations are already represented by that snapshot.
+    pub(crate) fn register_layout_mutation_consumer(&mut self) {
+        self.layout_mutation_cursor = Some(self.mutation_revision);
+        self.prune_mutation_journal();
+    }
+
+    /// Acknowledge only the source mutations incorporated by Layout.
+    pub(crate) fn acknowledge_layout_mutations(&mut self, revision: u64) {
+        if let Some(cursor) = self.layout_mutation_cursor.as_mut() {
+            *cursor = (*cursor).max(revision.min(self.mutation_revision));
+            self.prune_mutation_journal();
+        }
+    }
+
+    fn prune_mutation_journal(&mut self) {
+        let acknowledged = self
+            .layout_mutation_cursor
+            .map_or(self.acknowledged_mutation_revision, |layout| {
+                self.acknowledged_mutation_revision.min(layout)
+            });
         while self
             .mutation_journal
             .front()
-            .is_some_and(|mutation| mutation.revision <= self.acknowledged_mutation_revision)
+            .is_some_and(|mutation| mutation.revision <= acknowledged)
         {
             self.mutation_journal.pop_front();
         }
@@ -1391,15 +1472,107 @@ impl UiModel {
         Ok(())
     }
 
+    /// Replace Stylo's computed values and publish only actual property changes.
+    ///
+    /// This is deliberately separate from the source UI mutation journal:
+    /// consumers of computed styles must never cause Stylo to recascade its
+    /// own output by observing these changes as input mutations.
     pub fn replace_computed_styles(
         &mut self,
         handle: ElementHandle,
         styles: BTreeMap<String, String>,
     ) -> Result<(), UiError> {
-        self.element_mut(handle)
-            .ok_or(UiError::UnknownElement(handle))?
-            .computed_styles = styles;
+        let changed_properties = {
+            let element = self
+                .element_mut(handle)
+                .ok_or(UiError::UnknownElement(handle))?;
+            let mut changed = std::collections::BTreeSet::new();
+
+            for (name, previous) in &element.computed_styles {
+                if styles.get(name) != Some(previous) {
+                    changed.insert(name.clone());
+                }
+            }
+            for name in styles.keys() {
+                if !element.computed_styles.contains_key(name) {
+                    changed.insert(name.clone());
+                }
+            }
+
+            if changed.is_empty() {
+                return Ok(());
+            }
+
+            element.computed_styles = styles;
+            changed.into_iter().collect::<Vec<_>>()
+        };
+
+        self.computed_style_revision = self
+            .computed_style_revision
+            .checked_add(1)
+            .expect("computed-style revision exhausted");
+        self.computed_style_journal.push_back(ComputedStyleChange {
+            revision: self.computed_style_revision,
+            element: handle,
+            changed_properties,
+        });
         Ok(())
+    }
+
+    /// Current global revision of computed-style output.
+    pub fn computed_style_revision(&self) -> u64 {
+        self.computed_style_revision
+    }
+
+    /// Last computed-style revision acknowledged by one independent consumer.
+    pub fn computed_style_cursor(&self, consumer: ComputedStyleConsumer) -> u64 {
+        self.computed_style_cursors[consumer.index()]
+    }
+
+    /// Read the computed-style deltas after a consumer's current revision.
+    pub fn computed_style_changes_for(
+        &self,
+        consumer: ComputedStyleConsumer,
+    ) -> impl Iterator<Item = &ComputedStyleChange> {
+        self.computed_style_changes_since(self.computed_style_cursor(consumer))
+    }
+
+    /// Read the computed-style deltas after an explicit revision.
+    pub fn computed_style_changes_since(
+        &self,
+        revision: u64,
+    ) -> impl Iterator<Item = &ComputedStyleChange> {
+        self.computed_style_journal
+            .iter()
+            .filter(move |change| change.revision > revision)
+    }
+
+    /// Acknowledge delivery only for the specified consumer.
+    ///
+    /// Journal entries are reclaimed only after both Layout and Renderer
+    /// have advanced past them, preventing one consumer from erasing changes
+    /// before the other consumer has observed them.
+    pub fn acknowledge_computed_style_changes(
+        &mut self,
+        consumer: ComputedStyleConsumer,
+        revision: u64,
+    ) {
+        let cursor = &mut self.computed_style_cursors[consumer.index()];
+        *cursor = (*cursor).max(revision.min(self.computed_style_revision));
+
+        let acknowledged = self
+            .computed_style_cursors
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or_default();
+        while self
+            .computed_style_journal
+            .front()
+            .is_some_and(|change| change.revision <= acknowledged)
+        {
+            self.computed_style_journal.pop_front();
+        }
     }
     pub fn computed_styles(&self, handle: ElementHandle) -> Option<&BTreeMap<String, String>> {
         Some(&self.element(handle)?.computed_styles)
@@ -2092,6 +2265,166 @@ mod ghost_revival_tests {
                 .unwrap()
                 .deque()
                 .is_ghost()
+        );
+    }
+}
+
+#[cfg(test)]
+mod mutation_consumer_tests {
+    use super::*;
+
+    #[test]
+    fn stylo_acknowledgement_does_not_discard_mutations_before_layout_consumes_them() {
+        let mut ui = UiModel::new();
+        let root = ui.create_root_deque().unwrap();
+        let element = ui.create_element(root, "div", End::Back).unwrap();
+        let layout_cursor_before_registration = ui.layout_mutation_cursor;
+        assert_eq!(layout_cursor_before_registration, None);
+
+        ui.register_layout_mutation_consumer();
+        let registered_at = ui.mutation_revision();
+        ui.set_style(element, "width", "100px").unwrap();
+        let mutation_revision = ui.mutation_revision();
+
+        // Stylo can advance first, but the independent Layout cursor retains
+        // the source mutation until Layout has observed it.
+        ui.acknowledge_mutations(mutation_revision);
+        assert_eq!(ui.mutation_journal.len(), 1);
+        assert_eq!(
+            ui.mutation_journal.front().unwrap().revision,
+            mutation_revision
+        );
+
+        ui.acknowledge_layout_mutations(mutation_revision);
+        assert!(ui.mutation_journal.is_empty());
+        assert!(ui.layout_mutation_cursor.unwrap() >= registered_at);
+    }
+
+    #[test]
+    fn mutation_journal_keeps_legacy_stylo_pruning_when_layout_is_not_registered() {
+        let mut ui = UiModel::new();
+        let root = ui.create_root_deque().unwrap();
+        let element = ui.create_element(root, "div", End::Back).unwrap();
+        ui.set_style(element, "width", "100px").unwrap();
+        let revision = ui.mutation_revision();
+        ui.acknowledge_mutations(revision);
+        assert!(ui.mutation_journal.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod computed_style_change_tests {
+    use super::*;
+
+    fn create_element() -> (UiModel, ElementHandle) {
+        let mut ui = UiModel::new();
+        let root = ui.create_root_deque().unwrap();
+        let element = ui.create_element(root, "div", End::Back).unwrap();
+        (ui, element)
+    }
+
+    #[test]
+    fn computed_style_changes_are_property_level_and_do_not_become_ui_mutations() {
+        let (mut ui, element) = create_element();
+        let source_revision = ui.mutation_revision();
+
+        ui.replace_computed_styles(
+            element,
+            BTreeMap::from([
+                ("color".into(), "red".into()),
+                ("width".into(), "100px".into()),
+            ]),
+        )
+        .unwrap();
+
+        assert_eq!(ui.mutation_revision(), source_revision);
+        assert_eq!(ui.computed_style_revision(), 1);
+        let first = ui.computed_style_changes_since(0).next().unwrap();
+        assert_eq!(first.element, element);
+        assert_eq!(first.changed_properties, ["color", "width"]);
+
+        // Reapplying an identical computed map must not create a false delta.
+        ui.replace_computed_styles(
+            element,
+            BTreeMap::from([
+                ("color".into(), "red".into()),
+                ("width".into(), "100px".into()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(ui.computed_style_revision(), 1);
+
+        // Changed, removed, and newly-added properties are all reported.
+        ui.replace_computed_styles(
+            element,
+            BTreeMap::from([
+                ("color".into(), "blue".into()),
+                ("opacity".into(), "0.5".into()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(ui.computed_style_revision(), 2);
+        let second = ui.computed_style_changes_since(1).next().unwrap();
+        assert_eq!(second.changed_properties, ["color", "opacity", "width"]);
+        assert_eq!(ui.computed_styles(element).unwrap().get("width"), None);
+    }
+
+    #[test]
+    fn layout_and_renderer_acknowledge_computed_style_changes_independently() {
+        let (mut ui, element) = create_element();
+        ui.replace_computed_styles(
+            element,
+            BTreeMap::from([("display".into(), "block".into())]),
+        )
+        .unwrap();
+        let first_revision = ui.computed_style_revision();
+
+        ui.acknowledge_computed_style_changes(ComputedStyleConsumer::Layout, first_revision);
+        assert_eq!(
+            ui.computed_style_cursor(ComputedStyleConsumer::Layout),
+            first_revision
+        );
+        assert_eq!(ui.computed_style_cursor(ComputedStyleConsumer::Renderer), 0);
+        assert_eq!(ui.computed_style_journal.len(), 1);
+        assert_eq!(
+            ui.computed_style_changes_for(ComputedStyleConsumer::Renderer)
+                .count(),
+            1
+        );
+
+        ui.replace_computed_styles(element, BTreeMap::from([("display".into(), "flex".into())]))
+            .unwrap();
+        let latest_revision = ui.computed_style_revision();
+
+        // Renderer receives both deltas. Its acknowledgement lets the
+        // journal reclaim revision 1, while Layout still holds revision 2.
+        assert_eq!(
+            ui.computed_style_changes_for(ComputedStyleConsumer::Renderer)
+                .count(),
+            2
+        );
+        ui.acknowledge_computed_style_changes(ComputedStyleConsumer::Renderer, latest_revision);
+        assert_eq!(ui.computed_style_journal.len(), 1);
+
+        ui.acknowledge_computed_style_changes(ComputedStyleConsumer::Layout, latest_revision);
+        assert!(ui.computed_style_journal.is_empty());
+    }
+
+    #[test]
+    fn computed_style_acknowledgement_is_monotonic_and_clamped_to_current_revision() {
+        let (mut ui, element) = create_element();
+        ui.replace_computed_styles(element, BTreeMap::from([("color".into(), "red".into())]))
+            .unwrap();
+
+        ui.acknowledge_computed_style_changes(ComputedStyleConsumer::Layout, u64::MAX);
+        assert_eq!(
+            ui.computed_style_cursor(ComputedStyleConsumer::Layout),
+            ui.computed_style_revision()
+        );
+        ui.acknowledge_computed_style_changes(ComputedStyleConsumer::Layout, 0);
+        assert_eq!(
+            ui.computed_style_cursor(ComputedStyleConsumer::Layout),
+            ui.computed_style_revision()
         );
     }
 }
